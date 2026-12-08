@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 from datetime import datetime, timezone
 from typing import Any
@@ -178,6 +179,7 @@ class TwitterClient:
         self._session = session
         self._owns_session = session is None
         self.retries = retries
+        self._shared_url = os.environ.get('DIFFBOT_TWITTER_SOURCE', '').rstrip('/')
         self._guest_token = ""
         self._guest_at = 0.0
 
@@ -262,6 +264,10 @@ class TwitterClient:
     async def resolve_user(self, screen_name: str) -> tuple[str, str]:
         """返回 (user_id, display_name)。"""
         name = screen_name.lstrip("@")
+        if self._shared_url:
+            rows = await self._shared_tweets(name, limit=20)
+            own = next((r for r in rows if r.get('author_handle','').lower()==name.lower()), {})
+            return str(own.get('author_id') or name), name
         data = await self._gql(
             QID_USER,
             "UserByScreenName",
@@ -282,6 +288,21 @@ class TwitterClient:
     async def list_tweets(
         self, screen_name: str, *, after: str | None = None, limit: int = 20
     ) -> list[DiscordMessage]:
+        if self._shared_url:
+            rows = await self._shared_tweets(screen_name.lstrip('@'), after=after, limit=limit)
+            messages = []
+            for row in rows:
+                attachments = []
+                for media in row.get('media', []):
+                    url = media.get('url') if media.get('kind')=='photo' else media.get('thumbnail_url')
+                    if url:
+                        attachments.append(DiscordAttachment(id=url, filename=url.rsplit('/',1)[-1],
+                            url=url, content_type='image/*'))
+                messages.append(DiscordMessage(id=row['tweet_id'], channel_id=screen_name.lstrip('@'),
+                    guild_id='', author_id=row.get('author_id') or row['author_handle'],
+                    author_name=row['author_handle'], content=row['text'], timestamp=row['created_at'],
+                    attachments=attachments))
+            return messages
         uid, display = await self.resolve_user(screen_name)
         data = await self._gql(
             QID_TWEETS,
@@ -307,6 +328,20 @@ class TwitterClient:
             msgs.append(m)
         msgs.sort(key=lambda m: int(m.id) if m.id.isdigit() else 0)
         return msgs
+
+    async def _shared_tweets(self, handle, *, after=None, limit=20):
+        await self._ensure_session()
+        params = {'limit': max(1, min(limit, 100))}
+        if after:
+            params['after'] = after
+        try:
+            async with self._session.get(self._shared_url + '/v1/users/' + quote(handle, safe='') + '/tweets',
+                    params=params, timeout=aiohttp.ClientTimeout(total=110)) as response:
+                if response.status != 200:
+                    raise TwitterError('共享抓取源暂不可用', status=response.status)
+                return (await response.json())['tweets']
+        except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, ValueError):
+            raise TwitterError('共享抓取源暂不可用') from None
 
     async def download_image(
         self, url: str, dest: Any, *, max_bytes: int = 8 * 1024 * 1024

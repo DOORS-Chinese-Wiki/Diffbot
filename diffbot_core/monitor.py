@@ -182,7 +182,7 @@ class MonitorEngine:
             if c.timestamp > last_ts or (c.timestamp == last_ts and c.rc_id > last_rc)
         ]
 
-        if first:
+        if first and not last_ts:
             # 首次运行只建立游标，不回放历史
             if changes:
                 newest = max(changes, key=lambda c: (c.timestamp, c.rc_id))
@@ -246,17 +246,37 @@ class MonitorEngine:
                     continue
                 info = infos.get(c.rc_id)
                 preview = previews.get(c.rc_id)
-                text = format_change(site, c, info, preview, self.cfg.push)
+                group_lang = (
+                    self.manage.get_group_lang(gid)
+                    if self.manage is not None
+                    else None
+                )
+                text = format_change(
+                    site, c, info, preview, self.cfg.push, template_lang=group_lang
+                )
                 per_group.setdefault(gid, []).append((c, text, (info, preview)))
 
         for gid, items in per_group.items():
-            digest_th = (
-                (self.manage.get_group_digest(gid) if self.manage else None)
-                or site.digest_threshold_override
-                or self.cfg.poll.digest_threshold
+            group_lang = (
+                self.manage.get_group_lang(gid) if self.manage is not None else None
             )
-            if len(items) >= digest_th:
-                digest = format_digest(site, [c for c, _t, _i in items], self.cfg.push)
+            group_digest = (
+                self.manage.get_group_digest(gid) if self.manage is not None else None
+            )
+            if group_digest is not None:
+                digest_th = group_digest
+            elif site.digest_threshold_override is not None:
+                digest_th = site.digest_threshold_override
+            else:
+                digest_th = self.cfg.poll.digest_threshold
+            # 0 表示关闭聚合，逐条推送。
+            if digest_th and len(items) >= digest_th:
+                digest = format_digest(
+                    site,
+                    [c for c, _t, _i in items],
+                    self.cfg.push,
+                    template_lang=group_lang,
+                )
                 visual = (
                     self.manage.get_group_visual(gid)
                     if self.manage is not None
@@ -265,7 +285,9 @@ class MonitorEngine:
                 image_path = None
                 if visual:
                     image_path = self._render_digest_visual(
-                        site, [c for c, _t, _i in items]
+                        site,
+                        [c for c, _t, _i in items],
+                        template_lang=group_lang,
                     )
                 await self.sender(
                     gid, digest, image_path=image_path,
@@ -284,7 +306,9 @@ class MonitorEngine:
                 for c, text, (info, preview) in items:
                     image_path = None
                     if visual:
-                        image_path = self._render_visual(site, c, info, preview)
+                        image_path = self._render_visual(
+                            site, c, info, preview, template_lang=group_lang
+                        )
                     await self.sender(
                         gid, text, image_path=image_path,
                         visual=visual,
@@ -294,26 +318,28 @@ class MonitorEngine:
                     )
                     self.stats["pushed"] += 1
 
-    def _render_digest_visual(self, site, changes):
+    def _render_digest_visual(self, site, changes, *, template_lang=None):
         """图文模式：渲染聚合摘要卡片；失败返回 None。"""
         try:
             out = self.cfg.data_dir / "visual"
             path = render_digest_image(
                 site, changes, out / f"{site.id}_digest_{int(time.time())}.png",
                 max_items=10,
+                template_lang=template_lang,
             )
             return str(path)
         except Exception as exc:  # noqa: BLE001
             LOG.warning("渲染聚合卡片失败（退回纯文本）: %s", exc)
             return None
 
-    def _render_visual(self, site, change, info, preview):
+    def _render_visual(self, site, change, info, preview, *, template_lang=None):
         """图文模式：渲染 diff 卡片；失败返回 None（退回纯文本）。"""
         try:
             out = self.cfg.data_dir / "visual"
             path = render_change_image(
                 site, change, info, out / f"{site.id}_{change.rc_id}.png",
                 max_lines=self.cfg.push.max_diff_lines,
+                template_lang=template_lang,
             )
             return str(path)
         except Exception as exc:  # noqa: BLE001

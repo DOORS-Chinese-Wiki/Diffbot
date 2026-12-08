@@ -395,7 +395,8 @@ class ManagementService:
         if raw is None:
             return int(self.cfg.push.throttle_per_minute)
         try:
-            return max(1, int(raw))
+            # 0 表示明确关闭该群限流；None 才表示沿用全局配置。
+            return max(0, int(raw))
         except ValueError:
             return int(self.cfg.push.throttle_per_minute)
 
@@ -404,7 +405,8 @@ class ManagementService:
         if raw is None:
             return None
         try:
-            return max(1, int(raw))
+            # 0 表示明确关闭该群聚合；None 才表示沿用站点/全局配置。
+            return max(0, int(raw))
         except ValueError:
             return None
 

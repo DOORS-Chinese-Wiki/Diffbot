@@ -1,220 +1,120 @@
-<div align="center">
-
 # DiffBot
 
-**MediaWiki 变更监控与 QQ 群推送机器人**
+**MediaWiki 变更监控与 QQ 官方群机器人**
 
 [English](README.md) | **简体中文**
 
-[![License](https://img.shields.io/badge/License-MIT-B96C00?style=flat-square)](LICENSE)
-[![Python](https://img.shields.io/badge/Python-3.12%2B-2F1B15?style=flat-square)](#快速开始)
-[![Docker](https://img.shields.io/badge/Docker-Ready-5C3A21?style=flat-square)](#快速开始)
+DiffBot 通过 MediaWiki Action API 监控维基变更，使用腾讯官方 QQ 机器人接口推送消息。支持按群订阅、差异图片、过滤规则、页面监视、聚合摘要，以及 Discord/Twitter 动态转发。订阅、游标、权限和审计记录保存在 SQLite 中。
 
-[功能](#功能) · [快速开始](#快速开始) · [配置](#配置) · [群指令](#群指令) · [许可](#许可)
+## 运行结构
 
-</div>
+默认部署在 Linux 上运行三个进程：
 
-<br>
+| 进程 | 入口 | 职责 |
+| :--- | :--- | :--- |
+| 官方网关 | `qq_official/listener.py` | SDK 鉴权、接收事件、上传图片、发送 Markdown 和消费发送队列 |
+| 本地连接服务 | `qq_official/onebot_proxy.py` | 私密消息与指令入口、身份绑定、共享队列 |
+| 维基监控 | `main.py` → `qq_official/standalone_diffbot.py` | 维基轮询、动态转发、指令处理和通知渲染 |
 
-## 功能
+监控进程继续复用 NcatBot 指令类和 `diffbot_core` 核心。默认入口不启动 `BotClient`，也不要求扫码登录。三个进程通过 `QQ_OFFICIAL_DATA` 下的私密 Unix socket 和状态文件协作，需要相容的本地账号和目录权限。
 
-基于 [NcatBot](https://docs.ncatbot.xyz)（OneBot v11 / NapCat）与 MediaWiki Action API 构建：
-
-- **多站点订阅**：支持任意标准 MediaWiki Action API 站点（自建站、Miraheze、Fandom 等），可按群独立订阅，支持中英文模板、时区转换和 Bot 账号登录。
-- **Diff 图片卡片**：用 Pillow 把词条差异渲染为深色红绿对比卡片，渲染或发送失败时自动回退为纯文本。
-- **防刷屏与重试**：单轮变更达到阈值自动合并摘要，每群独立令牌桶限流，长文本按行分段；首次启动只对齐游标不回填历史；API 遇 429 或 5xx 指数退避重试。
-- **过滤与监视**：支持按命名空间 ID、最小字节变动（`minbytes`）、用户名黑名单过滤，或启用页面白名单只推送指定页面。
-- **Discord / Twitter 转发**：通过 Discord REST API 轮询文本/公告频道，通过 [RSSHub](https://docs.rsshub.app/) 订阅 Twitter 时间线并转发到指定 QQ 群。
-- **群内热配置**：数据存放在 SQLite（WAL 模式，Schema v3 自动迁移）。YAML 配置文件只用于首次初始化，运行期间的增删改查和过滤都通过 QQ 群指令实时生效并记录审计日志（`audit` 表）。
+默认仅通过官方接口投递群消息。目标群必须有经过验证的群号与 OpenID 映射，未映射的目标会被拒绝。保留的兼容代码不要求运行 NapCat。
 
 ## 快速开始
 
-### Docker Compose（推荐，Linux）
+需要 **Linux、Python 3.12+**，以及已具备相应消息权限的 QQ 官方机器人应用。
 
 ```bash
 git clone https://github.com/DOORS-Chinese-Wiki/Diffbot.git
 cd Diffbot
-cp config.example.yaml config.yaml
-cp .env.example .env
+mkdir -p config official-data data
+cp plugins/diffbot/config.example.yaml config/diffbot.yaml
+cp deploy/qq-official.env.example .env
 ```
 
-编辑 `.env` 填写机器人 QQ 号 `QQ_ACCOUNT`，编辑 `config.yaml` 填写 `bot_uin` 和管理员 QQ `root`，然后启动并扫码登录：
+填写官方凭据和管理员设置，在 `config/diffbot.yaml` 中配置维基站点及初始订阅。升级时保留已有数据库：YAML 用于初始化新库，不会替换现有订阅和游标。
+
+启动前，在 `official-data/` 中准备以下私密文件，Docker 会将其挂载到 `QQ_OFFICIAL_DATA`。下方 systemd 步骤会将文件复制到共享状态目录。示例群号和 OpenID 均需替换成从该应用真实事件中核实的值：
+
+- `group-bindings.json`：`{"10001":{"group_openid":"YOUR_VERIFIED_GROUP_OPENID","official_only":true}}`
+- `group-allowlist.json`：`{"10001":{"allowed":true,"state":"active","official_only":true}}`
+
+应用凭据、群映射、身份记录、队列和数据库不应提交到 Git，读取权限只开放给服务账号。
+
+### Docker Compose
+
+Compose 同样运行三个服务并共享状态。准备好映射文件后，将目录权限交给容器账号（UID/GID 均为 `10001`）再启动：
 
 ```bash
+chmod 600 .env
+sudo chown -R 10001:10001 official-data data
+sudo chmod 700 official-data
 docker compose up -d --build
-docker compose logs -f napcat
+docker compose logs -f
 ```
 
-容器以非 root 用户 `bot` 运行，自带心跳健康检查（`python -m diffbot_core.healthcheck`），收到 `SIGTERM` 时会先停止轮询、排空队列再关闭数据库。
+### systemd
 
-### 本地运行（Linux / Windows）
-
-需要 **Python 3.12+**：
+将仓库放在 `/opt/diffbot`，创建虚拟环境并安装依赖：
 
 ```bash
-python -m venv .venv
-# Linux / macOS: source .venv/bin/activate
-# Windows:       .venv\Scripts\activate
-pip install -r requirements.txt
-cp config.example.yaml config.yaml
+cd /opt/diffbot
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
 ```
 
-按本地 NapCat 地址修改 `config.yaml` 中的 `ws_uri`（默认一般为 `ws://localhost:3001`），离线检查通过后启动：
+使用上方已经配置的 `.env` 和私密映射文件。首次安装时创建服务账号、可写目录并安装配置：
 
 ```bash
-python scripts/verify_zh_en.py
-python main.py
+id -u diffbot >/dev/null 2>&1 || sudo useradd --system --user-group --home-dir /opt/diffbot --shell /usr/sbin/nologin diffbot
+sudo install -d -m 0700 -o diffbot -g diffbot /opt/diffbot/data /var/lib/diffbot-qq-official
+sudo install -m 0600 .env /etc/diffbot-qq-official.env
+sudo install -m 0600 -o diffbot -g diffbot official-data/group-bindings.json official-data/group-allowlist.json /var/lib/diffbot-qq-official/
+sudo install -m 0644 deploy/diffbot.service deploy/diffbot-qq-official.service deploy/ddbot-onebot-proxy.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now ddbot-onebot-proxy.service diffbot-qq-official.service diffbot.service
+sudo journalctl -u diffbot -u diffbot-qq-official -u ddbot-onebot-proxy -f
 ```
+
+可选的灰机接口通过 `DIFFBOT_HUIJI_BROWSER_CDP=http://127.0.0.1:9227` 连接独立运行且已经人工验证的 Chromium 会话；安装 Playwright 本身不会启动或验证该会话。
 
 ## 配置
 
-| 环境变量 | 默认值 | 说明 |
-| :--- | :--- | :--- |
-| `DIFFBOT_CONFIG` | `config/diffbot.yaml` | DiffBot 配置文件路径 |
-| `DIFFBOT_DATA_DIR` | `./data` | 数据库与心跳文件目录 |
-| `DIFFBOT_ADMINS` | 空 | 额外的全局超级管理员 QQ（英文逗号分隔） |
-| `DIFFBOT_DISCORD_TOKEN` | 空 | Discord Bot Token（用于 `/bridge`） |
-| `DIFFBOT_RSSHUB_URL` | `https://rsshub.app` | RSSHub 实例地址（用于 Twitter 转发） |
-| `DIFFBOT_NO_UVLOOP` | `0` | Linux 下设为 `1` 关闭 `uvloop` |
+完整部署变量见 `deploy/qq-official.env.example`。
 
-<details>
-<summary>展开查看 YAML 配置示例（`config.yaml` 与 `plugins/diffbot/config.yaml`）</summary>
-
-### 宿主配置（`config.yaml`）
-
-```yaml
-bot_uin: '10000'
-root: '10001'
-adapters:
-  - type: napcat
-    platform: qq
-    enabled: true
-    config:
-      ws_uri: ws://localhost:3001
-      ws_token: ""
-plugin:
-  load_plugin: true
-```
-
-### 初始种子配置（`plugins/diffbot/config.yaml`）
-
-仅在首次创建数据库时导入，后续修改统一保存在 `data/diffbot.db`：
-
-```yaml
-sites:
-  doors_zh:
-    name: DOORS 中文维基
-    language: zh
-    api_url: https://zh.doorsgame.wiki/w/api.php
-    base_url: https://zh.doorsgame.wiki
-    timezone: Asia/Shanghai
-    icon: 🚪
-    enabled: true
-
-poll:
-  interval: 60
-  jitter: 5
-  batch_limit: 50
-  digest_threshold: 6
-
-push:
-  throttle_per_minute: 5
-  max_diff_lines: 12
-  visual: true
-```
-
-</details>
+| 环境变量 | 用途 |
+| :--- | :--- |
+| `QQ_OFFICIAL_APP_ID`、`QQ_OFFICIAL_APP_SECRET` | QQ 官方应用凭据 |
+| `QQ_OFFICIAL_DATA` | 共享私密状态和 socket；systemd 使用 `/var/lib/diffbot-qq-official` |
+| `QQ_OFFICIAL_DDBOT_BRIDGE=1` | 启用官方网关的投递与指令处理 |
+| `QQ_DDBOT_INDEPENDENT=1` | 让订阅后端独立运行，不等待旧 QQ 连接 |
+| `QQ_DDBOT_ROUTING=official-first` | 使用官方队列；每群的 `official_only` 策略禁止回退 |
+| `DIFFBOT_ROOT` | 仓库根目录；systemd 使用 `/opt/diffbot` |
+| `PYTHONPATH` | 仓库根目录和官方模块；systemd 使用 `/opt/diffbot:/opt/diffbot/qq_official` |
+| `DIFFBOT_CONFIG` | 维基配置，通常为 `/opt/diffbot/config/diffbot.yaml` |
+| `DIFFBOT_DATA_DIR` | 监控数据库、心跳和渲染文件目录 |
+| `DIFFBOT_ADMINS` | 额外的全局管理员 QQ 号，以英文逗号分隔 |
 
 ## 群指令
 
-所有指令均支持带或不带 `/` 触发。群内订阅了多个站点时，可用 `@站点ID` 或 `--site 站点ID` 指定站点。
+在群中 @ 官方机器人发送 `/help`、`/wiki list` 或 `/status`。维基指令包括 `/wiki`、`/page`、`/filter`、`/diff`、`/recent`、`/check`、`/bridge` 和 `/bot`，具体用法可查看 `/help wiki`、`/help diff`。
 
-<details>
-<summary>展开查看完整群指令列表（`/wiki`、`/page`、`/filter`、`/diff`、`/bridge`、`/bot`）</summary>
+`/wiki list` 和维基通知只需上述三个服务。DDBOT 的 `/list`、`/watch`、`/unwatch` 等订阅指令需要另行运行 DDBOT，通过 `QQ_DDBOT_BACKEND` 配置后端地址，并在 `QQ_DDBOT_DATABASE` 提供其现有数据库。所附部署不会启动 DDBOT；未配置它不影响维基监控和官方投递。
 
-### 维基订阅（`/wiki`）
+管理指令需要先绑定身份，并通过既有管理员配置判定权限。官方 OpenID 不会自动取得群管理员权限。维护者可用 `qq_official/pair_user.py --qq <QQ号> --group <群号>` 生成限定群范围的一次性绑定码，再由对应用户发送 `/绑定 <绑定码>` 完成绑定。
 
-| 指令 | 说明 | 权限 |
-| :--- | :--- | :--- |
-| `/wiki list` | 查看本群已订阅站点与站点 ID | 所有人 |
-| `/wiki add <URL> [选项]` | 校验 API 后添加站点并开始监控 | 群管理员 |
-| `/wiki remove <站点ID>` | 退订站点（不会被种子配置重新恢复） | 群管理员 |
-| `/wiki edit <站点ID> [选项]` | 修改站点名称、语言、时区、API 或轮询间隔 | 群管理员 |
-| `/wiki enable\|disable <站点ID>` | 开启或暂停本群对该站点的推送 | 群管理员 |
-| `/wiki delete <站点ID>` | 全局删除站点及全部订阅、游标与监视记录 | 超级管理员 |
+## 测试
 
-`/wiki add` 与 `/wiki edit` 可选参数：`--lang <zh|en>`、`--name <名称>`、`--api <API_URL>`、`--user <用户名@机器人名:密码>`、`--interval <秒>`、`--digest <阈值>`。
-
-### 页面白名单（`/page`）
-
-| 指令 | 说明 | 权限 |
-| :--- | :--- | :--- |
-| `/page list [@站点]` | 查看本群监视页面列表 | 所有人 |
-| `/page watch <页面标题> [@站点]` | 加入监视白名单（启用后只推送白名单内页面） | 群管理员 |
-| `/page unwatch <页面标题> [@站点]` | 移出监视白名单 | 群管理员 |
-| `/page clear [@站点]` | 清空监视白名单，恢复全站过滤规则 | 群管理员 |
-
-### 过滤规则（`/filter`）
-
-| 指令 | 说明 | 权限 |
-| :--- | :--- | :--- |
-| `/filter show [@站点]` | 查看当前过滤规则 | 所有人 |
-| `/filter ns <0,1,10\|all> [@站点]` | 设置推送的命名空间 ID（`all` 不过滤） | 群管理员 |
-| `/filter minbytes <数值> [@站点]` | 设置最小字节变化阈值 | 群管理员 |
-| `/filter ignore <用户名> [@站点]` | 忽略指定编辑者（再次执行或加 `-` 前缀解除） | 群管理员 |
-
-### 手动查询
-
-| 指令 | 说明 | 权限 |
-| :--- | :--- | :--- |
-| `/diff <条目标题> [版本号] [@站点]` | 查询指定页面的版本差异 | 所有人 |
-| `/recent [数量=5] [@站点]` | 查看站点最近更改 | 所有人 |
-
-### Discord / Twitter 转发（`/bridge`）
-
-| 指令 | 说明 | 权限 |
-| :--- | :--- | :--- |
-| `/bridge list` | 查看本群绑定的 Discord 与 Twitter 源 | 所有人 |
-| `/bridge add <频道ID\|@推特Handle\|URL>` | 绑定并开启自动转发 | 群管理员 |
-| `/bridge remove <源ID或Handle>` | 取消本群绑定 | 群管理员 |
-| `/bridge enable\|disable <源ID>` | 暂停或恢复本群接收 | 群管理员 |
-| `/bridge filter show [--source 源]` | 查看转发过滤规则 | 所有人 |
-| `/bridge filter keyword <关键词>` | 设置关键词过滤（`-词` 移除，`all` 清空） | 群管理员 |
-| `/bridge filter ignore <作者>` | 屏蔽指定作者（`-作者` 移除） | 群管理员 |
-| `/bridge filter bots on\|off` | 是否过滤 Discord 机器人消息 | 群管理员 |
-| `/bridge delete <源ID>` | 全局删除该动态源 | 超级管理员 |
-
-### 机器人管理（`/bot`）
-
-| 指令 | 说明 | 权限 |
-| :--- | :--- | :--- |
-| `/bot status` | 查看运行时间、订阅数和统计信息 | 所有人 |
-| `/bot visual on\|off` | 切换图文卡片 / 纯文本推送 | 群管理员 |
-| `/bot lang zh\|en` | 切换本群提示语言 | 群管理员 |
-| `/bot admin add\|remove <QQ>` | 增删管理员白名单 | 超级管理员 |
-| `/bot reload` | 重新读取种子配置并同步调度 | 超级管理员 |
-| `/help [指令名]` | 按当前用户权限显示帮助 | 所有人 |
-
-</details>
-
-<details>
-<summary>展开查看目录结构与离线测试</summary>
-
-```text
-plugins/diffbot/main.py     NcatBot 插件入口（消息分发、权限校验、指令路由）
-diffbot_core/               核心逻辑（commands, manage, config, mw_api, monitor,
-                            discord_api, rss_api, repost, formatter, render, i18n,
-                            pusher, store, healthcheck）
-```
+在 Linux 上运行：
 
 ```bash
-pip install -e ".[dev]"
-pytest
+pip install -r requirements.txt pytest pytest-asyncio
+export PYTHONPATH="$PWD:$PWD/qq_official"
+pytest tests
+python -m unittest discover -s qq_official -p 'test_*.py'
 ```
 
-测试完全离线运行，不需要网络连接或 QQ 登录。
-
-</details>
+测试使用本地样本和模拟接口，不需要向 QQ 群发送消息。Unix socket 和 POSIX 信号相关测试不能直接在 Windows 上运行。
 
 ## 许可
 

@@ -13,6 +13,7 @@ import logging
 import sys
 import time
 import types
+from unittest.mock import Mock
 from pathlib import Path
 
 import pytest
@@ -170,6 +171,7 @@ def make_plugin(tmp_path, *, admins=("999999",)):
     manage.engine = plugin.engine
     plugin.bridge = main.BridgeService(store, cfg, discord=cfg.discord)
     plugin.repost = None
+    plugin.transport = types.SimpleNamespace(mapped=Mock(return_value=False))
     plugin.started_at = time.time()
     return main, plugin, store, manage
 

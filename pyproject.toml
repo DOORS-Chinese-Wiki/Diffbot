@@ -1,14 +1,17 @@
 [project]
 name = "diffbot"
-version = "0.1.0"
-description = "MediaWiki Diff Bot QQ 机器人（NcatBot + MediaWiki Action API）"
+version = "0.2.0"
+description = "MediaWiki change notifications through the official QQ Bot API"
 requires-python = ">=3.12"
 dependencies = [
   "aiohttp>=3.9",
   "PyYAML>=6.0",
   "tzdata>=2024.1",
   "Pillow>=10.0",
-  "ncatbot5>=0.5",
+  "ncatbot5>=5.5.8,<6",
+  "qqbot-agent-sdk==1.2.2",
+  "httpx>=0.28,<1",
+  "playwright>=1.65,<2",
   "uvloop>=0.19; sys_platform == 'linux'",
 ]
 

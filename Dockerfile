@@ -1,31 +1,31 @@
-# DiffBot — Linux 容器镜像
 FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    TZ=Asia/Shanghai \
-    DIFFBOT_DATA_DIR=/app/data
+    TZ=Asia/Singapore \
+    DIFFBOT_ROOT=/opt/diffbot \
+    DIFFBOT_CONFIG=/opt/diffbot/config/diffbot.yaml \
+    DIFFBOT_DATA_DIR=/opt/diffbot/data \
+    QQ_OFFICIAL_DATA=/var/lib/diffbot-qq-official \
+    PYTHONPATH=/opt/diffbot:/opt/diffbot/qq_official
 
-WORKDIR /app
+WORKDIR /opt/diffbot
 
-# 依赖层独立缓存
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# 非 root 用户运行
-RUN groupadd -r bot && useradd -r -g bot -d /app -s /usr/sbin/nologin bot \
-    && mkdir -p /app/data /app/config \
-    && chown -R bot:bot /app
+RUN groupadd --gid 10001 diffbot \
+    && useradd --uid 10001 --gid diffbot --home-dir /opt/diffbot --shell /usr/sbin/nologin diffbot \
+    && mkdir -p /opt/diffbot/data /opt/diffbot/config /var/lib/diffbot-qq-official \
+    && chown -R diffbot:diffbot /opt/diffbot /var/lib/diffbot-qq-official
 
-COPY --chown=bot:bot . .
+COPY --chown=diffbot:diffbot . .
 
-USER bot
+USER diffbot
 
-# 健康检查：心跳文件 + SQLite 可读
 HEALTHCHECK --interval=60s --timeout=10s --start-period=180s --retries=3 \
     CMD ["python", "-m", "diffbot_core.healthcheck"]
 
-# exec 形式确保 SIGTERM 直达 python，优雅退出
 CMD ["python", "main.py"]

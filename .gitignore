@@ -23,7 +23,11 @@ data/
 napcat/
 /config.yaml
 /config/
-!plugins/diffbot/config.yaml
+plugins/diffbot/config.yaml
+group-bindings.json
+group-allowlist.json
+official-data/
+*.sock
 .env
 .env.*
 !.env.example

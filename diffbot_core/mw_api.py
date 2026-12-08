@@ -9,14 +9,16 @@ from __future__ import annotations
 
 import asyncio
 import html
+import os
 import re
+from urllib.parse import urlsplit
 from typing import Any
 
 import aiohttp
 
 from .models import DiffInfo, DiffLine
 
-DEFAULT_UA = "DiffBot/0.1 (MediaWiki change notifier)"
+DEFAULT_UA = "MediaWikiBot/1.0 (+https://wiki.yatmt.site)"
 
 
 class MediaWikiError(RuntimeError):
@@ -149,6 +151,17 @@ class MediaWikiClient:
         """GET api.php，自动重试；API error 响应抛 MediaWikiError。"""
         await self._ensure_session()
         query = {"format": "json", "formatversion": "2", **params}
+        endpoint = os.environ.get('DIFFBOT_HUIJI_BROWSER_CDP')
+        if endpoint and urlsplit(self.api_url).hostname == 'thebrokenscript.huijiwiki.com':
+            from .huiji_browser import browser_json
+            try:
+                data = await browser_json(self.api_url,query,endpoint,self._timeout)
+            except Exception as exc:
+                raise MediaWikiError('灰机浏览器读取失败：'+type(exc).__name__) from exc
+            if data.get('error'):
+                err = data['error']
+                raise MediaWikiError(f"{err.get('code','unknown')}: {err.get('info','')}")
+            return data
         headers = {"User-Agent": self._ua}
         last_exc: Exception | None = None
         for attempt in range(self.retries):

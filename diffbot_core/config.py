@@ -135,7 +135,7 @@ class BotConfig:
     rsshub: RsshubConfig = field(default_factory=RsshubConfig)
     admins: list[str] = field(default_factory=list)
     data_dir: Path = field(default_factory=lambda: Path("./data"))
-    user_agent: str = "DiffBot/0.1 (MediaWiki change notifier)"
+    user_agent: str = "MediaWikiBot/1.0 (+https://wiki.yatmt.site)"
 
     @classmethod
     def load(cls, path: Path | str | None = None) -> "BotConfig":

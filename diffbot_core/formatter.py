@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 from .config import PushConfig, WikiSite
 from .i18n import get_message
@@ -28,9 +28,26 @@ def local_time(ts: str, tz_name: str) -> str:
 
 
 def diff_url(site: WikiSite, change: Change) -> str:
+    base = site.base_url.rstrip("/")
+    host = (urlparse(base).hostname or "").lower()
+    if host.endswith("wiki.gg"):
+        return f"{base}/wiki/Special:Diff/{change.revid}"
     q = quote(change.title, safe="")
     old = change.old_revid if change.old_revid else "prev"
-    return f"{site.base_url}/w/index.php?title={q}&diff={change.revid}&oldid={old}"
+    if host.endswith(".huijiwiki.com"):
+        return f"{base}/index.php?title={q}&diff={change.revid}&oldid={old}"
+    return f"{base}/w/index.php?title={q}&diff={change.revid}&oldid={old}"
+
+
+def recent_changes_url(site: WikiSite) -> str:
+    """站点最近变更页地址（兼容 wiki.gg 的 /wiki 路径）。"""
+    base = site.base_url.rstrip("/")
+    host = (urlparse(base).hostname or "").lower()
+    if host.endswith("wiki.gg"):
+        return f"{base}/wiki/Special:RecentChanges"
+    if host.endswith(".huijiwiki.com"):
+        return f"{base}/index.php?title=Special:RecentChanges"
+    return f"{base}/w/index.php?title=Special:RecentChanges"
 
 
 def format_change(
@@ -39,14 +56,16 @@ def format_change(
     info: DiffInfo | None = None,
     preview: list[str] | None = None,
     cfg: PushConfig | None = None,
+    template_lang: str | None = None,
 ) -> str:
     """格式化单条变更消息（计划书 §4.3 / §6.3 结构）。"""
     cfg = cfg or PushConfig()
-    lang = site.language
+    site_lang = site.language
+    lang = template_lang or site_lang
     L = lambda key, **kw: get_message(lang, key, **kw)  # noqa: E731
 
     head_key = "page_created" if change.type == "new" else "page_updated"
-    site_tag = "[EN]" if lang.startswith("en") else ("[ZH]" if lang.startswith("zh") else f"[{lang.upper()}]")
+    site_tag = "[EN]" if site_lang.startswith("en") else ("[ZH]" if site_lang.startswith("zh") else f"[{site_lang.upper()}]")
     lines = [f"{site.icon}{site_tag} {L(head_key, title=change.title)}"]
     lines.append(f"{L('editor')}: {change.user}")
     lines.append(f"{L('time')}: {local_time(change.timestamp, site.timezone)}")
@@ -83,11 +102,17 @@ def format_change(
     return "\n".join(lines)
 
 
-def format_digest(site: WikiSite, changes: list[Change], cfg: PushConfig | None = None) -> str:
+def format_digest(
+    site: WikiSite,
+    changes: list[Change],
+    cfg: PushConfig | None = None,
+    template_lang: str | None = None,
+) -> str:
     """批量变更聚合为一条摘要（防消息轰炸）。"""
-    lang = site.language
+    site_lang = site.language
+    lang = template_lang or site_lang
     L = lambda key, **kw: get_message(lang, key, **kw)  # noqa: E731
-    site_tag = "[EN]" if lang.startswith("en") else ("[ZH]" if lang.startswith("zh") else f"[{lang.upper()}]")
+    site_tag = "[EN]" if site_lang.startswith("en") else ("[ZH]" if site_lang.startswith("zh") else f"[{site_lang.upper()}]")
     lines = [f"{site.icon}{site_tag} " + L("digest_header", n=len(changes))]
     for c in changes[:10]:
         delta = f"+{c.sizediff}" if c.sizediff >= 0 else str(c.sizediff)

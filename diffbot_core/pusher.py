@@ -1,4 +1,4 @@
-"""限流推送器：令牌桶 + 每群队列 worker + 积压聚合 + 长消息分段。"""
+"""推送器：可关闭的令牌桶 + 每群队列 worker + 积压聚合 + 长消息分段。"""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ class PushItem:
     text: str
     image_path: str | None = None
     visual: bool | None = None          # None 表示沿用全局 push.visual
-    throttle_per_minute: int | None = None  # None 表示沿用全局限流
+    throttle_per_minute: int | None = None  # None 沿用全局；0 关闭限流
 
 
 class TokenBucket:
@@ -82,7 +82,7 @@ class Pusher:
     def __init__(self, sender: Sender, cfg: PushConfig) -> None:
         self._sender = sender
         self._cfg = cfg
-        self._queues: dict[str, asyncio.Queue[str]] = {}
+        self._queues: dict[str, asyncio.Queue[PushItem]] = {}
         self._workers: dict[str, asyncio.Task[None]] = {}
         self._buckets: dict[str, TokenBucket] = {}
         self._stopping = False
@@ -114,14 +114,21 @@ class Pusher:
     ) -> None:
         """入队一条推送；队列满时与积压内容聚合成摘要。
 
-        visual / throttle_per_minute 允许按群覆盖（None 用全局配置）。
+        visual / throttle_per_minute 允许按群覆盖（None 用全局配置，
+        throttle_per_minute=0 表示关闭该群限流）。
         """
         q = self._queues.get(group_id)
         if q is None:
-            q = asyncio.Queue(maxsize=self._cfg.max_pending)
+            # max_pending=0 时 asyncio.Queue 无容量上限。
+            q = asyncio.Queue(maxsize=max(0, self._cfg.max_pending))
             self._queues[group_id] = q
-            rate = throttle_per_minute or self._cfg.throttle_per_minute
-            self._buckets[group_id] = TokenBucket(rate)
+            rate = (
+                self._cfg.throttle_per_minute
+                if throttle_per_minute is None
+                else throttle_per_minute
+            )
+            if rate > 0:
+                self._buckets[group_id] = TokenBucket(rate)
             self._workers[group_id] = asyncio.create_task(self._worker(group_id, q))
         item = PushItem(
             text=text, image_path=image_path, visual=visual,
@@ -155,18 +162,16 @@ class Pusher:
                 item: PushItem = await q.get()
                 try:
                     bucket = self._buckets.get(group_id)
-                    if bucket is None:
-                        bucket = TokenBucket(
-                            item.throttle_per_minute or self._cfg.throttle_per_minute
-                        )
-                        self._buckets[group_id] = bucket
-                    await bucket.acquire()
+                    if bucket is not None:
+                        await bucket.acquire()
                     visual = self._cfg.visual if item.visual is None else item.visual
                     if visual and item.image_path:
                         # 图文模式：只发图；图发失败退回纯文本
                         try:
                             await self._sender(group_id, "", image_path=item.image_path)
-                        except Exception:
+                        except Exception as error:
+                            if getattr(error, "delivery_uncertain", False):
+                                raise
                             for chunk in split_message(
                                 item.text, self._cfg.max_message_chars
                             ):

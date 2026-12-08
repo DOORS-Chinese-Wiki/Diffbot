@@ -34,12 +34,15 @@ from diffbot_core.config import BotConfig
 from diffbot_core.formatter import format_change, format_digest
 from diffbot_core.i18n import get_message
 from diffbot_core.manage import BridgeService, ManagementService
+from diffbot_core.models import DiffInfo, DiffLine
 from diffbot_core.monitor import MonitorEngine
 from diffbot_core.mw_api import MediaWikiError, change_from_rc
 from diffbot_core.pusher import Pusher
 from diffbot_core.render import render_change_image, render_digest_image
 from diffbot_core.repost import RepostEngine
 from diffbot_core.store import Store
+from diffbot_core.command_target import should_ignore_command
+from diffbot_core.diffbot_transport import DiffBotTransport
 
 LOG = get_log("DiffBot")
 
@@ -82,7 +85,10 @@ class Ctx:
 
     async def reply(self, text: str | None = None, *, image: str | None = None) -> None:
         try:
-            await self.event.reply(text=text, image=image)
+            if self.is_group and self.plugin.transport.mapped(self.gid):
+                await self.plugin._send_text(self.gid,text or "",image_path=image)
+            else:
+                await self.event.reply(text=text, image=image)
         except Exception as exc:  # noqa: BLE001 — 回复失败不能拖垮插件
             LOG.error("回复失败：%s", exc)
 
@@ -272,9 +278,9 @@ async def h_filter_ignore(ctx: Ctx, args: ParsedArgs) -> None:
     await ctx.reply(ctx.L("filter_updated", site=site.id))
 
 
-async def _send_change(ctx: Ctx, site, change, info, preview) -> None:
-    """按本群图文设置输出变更（图文模式只发卡片图）。"""
-    visual = ctx.manage.get_group_visual(ctx.gid)
+async def _send_change(ctx: Ctx, site, change, info, preview, *, force_visual: bool = False) -> None:
+    """按本群设置输出变更；检查指令可强制只发 diff 图片。"""
+    visual = force_visual or ctx.manage.get_group_visual(ctx.gid)
     if visual:
         path = render_change_image(
             site,
@@ -282,10 +288,15 @@ async def _send_change(ctx: Ctx, site, change, info, preview) -> None:
             info,
             ctx.cfg.data_dir / "visual" / f"cmd_{site.id}_{change.revid}.png",
             max_lines=ctx.cfg.push.max_diff_lines,
+            template_lang=ctx.lang,
         )
         await ctx.reply(image=str(path))
         return
-    await ctx.reply(format_change(site, change, info, preview, ctx.cfg.push))
+    await ctx.reply(
+        format_change(
+            site, change, info, preview, ctx.cfg.push, template_lang=ctx.lang
+        )
+    )
 
 
 async def h_diff(ctx: Ctx, args: ParsedArgs) -> None:
@@ -337,6 +348,34 @@ async def h_diff(ctx: Ctx, args: ParsedArgs) -> None:
         raise CommandError(ctx.L("diff_failed", error=exc)) from exc
 
 
+async def h_check(ctx: Ctx, args: ParsedArgs) -> None:
+    """用站点最新的一条 recentchange 检查 diff 图片，不改动群设置或轮询游标。"""
+    site = _site(ctx, args)
+    await ctx.reply(ctx.L("check_querying", site=site.name))
+    client = ctx.plugin.engine.client_for(site)
+    try:
+        raw = await client.recentchanges(limit=1)
+        if not raw:
+            await ctx.reply(ctx.L("recent_empty"))
+            return
+        change = change_from_rc(site.id, raw[0])
+        if not change.revid:
+            raise CommandError(ctx.L("diff_not_found"))
+        if change.type == "new":
+            content = await client.page_content(change.revid)
+            info = DiffInfo(lines=[
+                DiffLine("add", line) for line in (content or "").splitlines()
+                if line.strip()
+            ]) if content else None
+        else:
+            info = await client.compare(
+                change.old_revid, change.revid, uselang=site.language
+            )
+        await _send_change(ctx, site, change, info, None, force_visual=True)
+    except MediaWikiError as exc:
+        raise CommandError(ctx.L("diff_failed", error=exc)) from exc
+
+
 async def h_recent(ctx: Ctx, args: ParsedArgs) -> None:
     site = _site(ctx, args)
     limit = int(args.get("limit") or 5)
@@ -355,10 +394,13 @@ async def h_recent(ctx: Ctx, args: ParsedArgs) -> None:
             site,
             changes,
             ctx.cfg.data_dir / "visual" / f"cmd_{site.id}_recent_{int(time.time())}.png",
+            template_lang=ctx.lang,
         )
         await ctx.reply(image=str(path))
         return
-    await ctx.reply(format_digest(site, changes, ctx.cfg.push))
+    await ctx.reply(
+        format_digest(site, changes, ctx.cfg.push, template_lang=ctx.lang)
+    )
 
 
 async def h_bot_status(ctx: Ctx, args: ParsedArgs) -> None:
@@ -585,6 +627,13 @@ COMMANDS: tuple[CommandSpec, ...] = (
         handler=h_diff,
         args=(ArgSpec("title", greedy=True),),
         flags=(_SITE_FLAG,),
+    ),
+    CommandSpec(
+        name="check",
+        summary="渲染最新一条变更的 diff 图片",
+        handler=h_check,
+        flags=(_SITE_FLAG,),
+        examples=("/check", "/check @站点ID"),
     ),
     CommandSpec(
         name="recent",
@@ -839,6 +888,9 @@ class DiffBotPlugin(NcatBotPlugin):
             self.store, self.cfg, discord=self.cfg.discord, rsshub=self.cfg.rsshub
         )
 
+        self.transport = DiffBotTransport(self)
+        await self.transport.start()
+
         self.pusher = Pusher(self._send_text, self.cfg.push)
         await self.pusher.start()
 
@@ -866,6 +918,7 @@ class DiffBotPlugin(NcatBotPlugin):
         await self.repost.stop()
         await self.engine.stop()
         await self.pusher.stop()
+        await self.transport.close()
         self.store.close()
         LOG.info("DiffBot 已卸载")
 
@@ -887,12 +940,7 @@ class DiffBotPlugin(NcatBotPlugin):
 
     async def _send_text(self, group_id, text, image_path=None, **_kw):
         try:
-            if image_path:
-                await self.api.qq.send_group_image(int(group_id), str(image_path))
-                if text:
-                    await self.api.qq.send_group_text(int(group_id), text)
-            elif text:
-                await self.api.qq.send_group_text(int(group_id), text)
+            await self.transport.send(group_id,text,image_path)
         except Exception as exc:  # noqa: BLE001 — 发送失败不能拖垮引擎
             LOG.error("发送到群 %s 失败: %s", group_id, exc)
             raise
@@ -931,6 +979,8 @@ class DiffBotPlugin(NcatBotPlugin):
     # ------------------------------------------------------------------
 
     async def _dispatch(self, name: str, event) -> None:
+        if should_ignore_command(event.data):
+            return
         is_group = bool(getattr(event.data, "group_id", None))
         gid = str(getattr(event.data, "group_id", "") or "")
         uid = str(getattr(event.data, "user_id", "") or "")
@@ -983,7 +1033,7 @@ class DiffBotPlugin(NcatBotPlugin):
 # 注册：单表 → ncatbot 装饰器（bare + "/" 双名）
 # ======================================================================
 
-_GROUP_NAMES = ("wiki", "page", "filter", "diff", "recent", "bot", "bridge", "help")
+_GROUP_NAMES = ("wiki", "page", "filter", "diff", "check", "recent", "bot", "bridge", "help")
 _PRIVATE_NAMES = ("help", "status", "bot")
 
 

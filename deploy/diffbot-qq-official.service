@@ -1,0 +1,26 @@
+[Unit]
+Description=DiffBot official QQ gateway and sender
+After=network-online.target ddbot-onebot-proxy.service
+Wants=network-online.target ddbot-onebot-proxy.service
+
+[Service]
+Type=simple
+User=diffbot
+Group=diffbot
+WorkingDirectory=/opt/diffbot
+EnvironmentFile=/etc/diffbot-qq-official.env
+Environment=PYTHONPATH=/opt/diffbot:/opt/diffbot/qq_official
+ExecStart=/opt/diffbot/.venv/bin/python /opt/diffbot/qq_official/listener.py
+StateDirectory=diffbot-qq-official
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
